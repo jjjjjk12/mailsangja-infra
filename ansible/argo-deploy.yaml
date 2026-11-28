@@ -1,0 +1,53 @@
+---
+- name: Argo CD 설치
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+
+  vars:
+    argocd_version: v3.6.3
+    argocd_install_url: "https://raw.githubusercontent.com/argoproj/argo-cd/{{ argocd_version }}/manifests/install.yaml"
+
+  tasks:
+    - name: argocd 네임스페이스 생성
+      ansible.builtin.command:
+        cmd: kubectl apply -f -
+        stdin: |
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: argocd
+      register: argocd_namespace
+      changed_when: argocd_namespace.stdout is search(' (created|configured)$')
+
+    - name: Argo CD 설치 매니페스트 적용
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - --server-side
+          - --field-manager=mailsangja-infra
+          - -n
+          - argocd
+          - -f
+          - "{{ argocd_install_url }}"
+
+    - name: Application CRD 등록 대기
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Established --timeout=120s
+        crd/applications.argoproj.io
+      changed_when: false
+
+    - name: Argo CD Deployment 준비 대기
+      ansible.builtin.command: >-
+        kubectl -n argocd wait --for=condition=Available
+        deployment --all --timeout=300s
+      changed_when: false
+
+    - name: Application Controller 롤아웃 대기
+      ansible.builtin.command: >-
+        kubectl -n argocd rollout status
+        statefulset/argocd-application-controller --timeout=300s
+      changed_when: false
