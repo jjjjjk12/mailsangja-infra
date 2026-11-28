@@ -1,0 +1,16 @@
+base: template:_images/ubuntu-24.04
+arch: aarch64
+vmType: vz
+
+cpus: 3
+memory: 8GiB
+disk: 60GiB
+
+networks:
+  - lima: user-v2
+
+mounts: []
+
+containerd:
+  system: false
+  user: false
