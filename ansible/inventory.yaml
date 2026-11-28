@@ -1,0 +1,14 @@
+all:
+  vars:
+    ansible_host: "lima-{{ inventory_hostname_short }}"
+    ansible_ssh_common_args: "-F {{ lookup('env', 'HOME') }}/.lima/{{ inventory_hostname_short }}/ssh.config"
+    ansible_python_interpreter: /usr/bin/python3
+  children:
+    control_plane:
+      hosts:
+        ms-cp:
+    workers:
+      hosts:
+        ms-worker-1:
+        ms-worker-2:
+        ms-gpu:

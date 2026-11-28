@@ -1,0 +1,6 @@
+k8s_minor: v1.36
+k8s_version: v1.36.7
+k8s_deb_version: 1.36.7-1.1
+calico_version: v3.33.1
+pod_cidr: 10.244.0.0/16
+cri_socket: unix:///run/containerd/containerd.sock

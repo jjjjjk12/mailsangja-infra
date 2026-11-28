@@ -1,0 +1,200 @@
+---
+- name: k8s node 준비
+  hosts: all
+  become: true
+  any_errors_fatal: true
+  vars:
+    k8s_repo: "https://pkgs.k8s.io/core:/stable:/{{ k8s_minor }}/deb/"
+  tasks:
+    - name: Swap off 확인
+      ansible.builtin.assert:
+        that: ansible_facts.swaptotal_mb == 0
+        fail_msg: "Disable swap in the VM before bootstrapping Kubernetes."
+    - name: IPv4 forwarding 켜두기
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-kubernetes.conf
+        content: "net.ipv4.ip_forward = 1\n"
+        mode: "0644"
+    - name: 포워딩 적용
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/90-kubernetes.conf
+      changed_when: false
+
+    - name: 키링 디렉토리 만들기
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+    - name: signing key 다운로드
+      ansible.builtin.get_url:
+        url: "{{ k8s_repo }}Release.key"
+        dest: /etc/apt/keyrings/kubernetes.asc
+        mode: "0644"
+    - name: k8s 저장소 등록
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        content: "deb [signed-by=/etc/apt/keyrings/kubernetes.asc] {{ k8s_repo }} /\n"
+        mode: "0644"
+    - name: k8s 패키지, containerd 설치
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - "containerd=2.*"
+          - "kubelet={{ k8s_deb_version }}"
+          - "kubeadm={{ k8s_deb_version }}"
+          - "kubectl={{ k8s_deb_version }}"
+    - name: k8s 패키지 고정
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: [kubelet, kubeadm, kubectl]
+    - name: containerd 설정 디렉토리 만들기
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+    - name: containerd 설정
+      ansible.builtin.copy:
+        dest: /etc/containerd/config.toml
+        mode: "0644"
+        content: |
+          version = 3
+          [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
+            runtime_type = "io.containerd.runc.v2"
+          [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
+            SystemdCgroup = true
+          [plugins."io.containerd.cri.v1.images".pinned_images]
+            sandbox = "registry.k8s.io/pause:3.10.2"
+      register: containerd_config
+    - name: containerd 활성화
+      ansible.builtin.systemd_service:
+        name: containerd
+        enabled: true
+        state: "{{ 'restarted' if containerd_config.changed else 'started' }}"
+
+- name: 칼리코 설치 및 컨트롤 플레인 초기화
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  vars:
+    calico_manifests: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests"
+  tasks:
+    - name: k8s 초기화
+      ansible.builtin.command:
+        cmd: >-
+          kubeadm init
+          --node-name={{ inventory_hostname }}
+          --apiserver-advertise-address={{ ansible_facts.eth0.ipv4.address }}
+          --kubernetes-version={{ k8s_version }}
+          --pod-network-cidr={{ pod_cidr }}
+          --cri-socket={{ cri_socket }}
+          --token-ttl=20m --skip-token-print
+        creates: /etc/kubernetes/admin.conf
+    - name: 칼리코 적용
+      ansible.builtin.command:
+        argv: [kubectl, create, -f, "{{ calico_manifests }}/{{ item }}"]
+      loop: [v3_projectcalico_org.yaml, tigera-operator.yaml]
+      register: calico_create
+      changed_when: calico_create.stdout | length > 0
+      failed_when: >-
+        calico_create.rc != 0 and (
+          calico_create.rc != 1 or
+          not calico_create.stderr_lines or
+          (calico_create.stderr_lines
+          | reject('match', '^Error from server [(]AlreadyExists[)]: ')
+          | list | length > 0)
+        )
+    - name: Installation API 대기
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Established --timeout=180s
+        crd/installations.operator.tigera.io
+      changed_when: false
+    - name: 기존 Calico Installation 확인
+      ansible.builtin.command: kubectl get installation default --ignore-not-found -o json
+      register: calico_installation
+      changed_when: false
+    - name: BGP 비활성화 및 VXLAN 사용
+      ansible.builtin.command:
+        cmd: kubectl create -f -
+        stdin: |
+          apiVersion: operator.tigera.io/v1
+          kind: Installation
+          metadata:
+            name: default
+          spec:
+            calicoNetwork:
+              bgp: Disabled
+              nodeAddressAutodetectionV4:
+                interface: "^eth0$"
+              ipPools:
+                - cidr: {{ pod_cidr }}
+                  encapsulation: VXLAN
+      when: calico_installation.stdout | length == 0
+
+    - name: 기존 Calico 네트워크 설정 검증
+      ansible.builtin.assert:
+        that:
+          - calico_network.bgp == 'Disabled'
+          - calico_network.nodeAddressAutodetectionV4.interface == '^eth0$'
+          - matching_pools | length > 0
+        fail_msg: "기존 Calico Installation의 BGP, VXLAN, 파드 CIDR 또는 노드 인터페이스가 설정과 다릅니다."
+      vars:
+        calico_network: "{{ (calico_installation.stdout | from_json).spec.calicoNetwork }}"
+        matching_pools: >-
+          {{ calico_network.ipPools | selectattr('cidr', 'equalto', pod_cidr)
+             | selectattr('encapsulation', 'equalto', 'VXLAN') | list }}
+      when: calico_installation.stdout | length > 0
+
+- name: worker 가입
+  hosts: workers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: kubelet config 확인
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_config
+    - name: worker 등록
+      when: not kubelet_config.stat.exists
+      block:
+        - name: Create a temporary worker join token on the control plane
+          ansible.builtin.command: >-
+            kubeadm token create --kubeconfig=/etc/kubernetes/admin.conf
+            --ttl 20m --print-join-command
+          delegate_to: "{{ groups['control_plane'][0] }}"
+          register: worker_join
+          no_log: true
+        - name: 클러스터 참가
+          ansible.builtin.command:
+            cmd: >-
+              {{ worker_join.stdout }} --node-name={{ inventory_hostname }}
+              --cri-socket={{ cri_socket }}
+          no_log: true
+
+- name: 클러스터 readiness
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: 노드 Ready 확인
+      ansible.builtin.command: kubectl wait --for=condition=Ready node/{{ item }} --timeout=60s
+      loop: "{{ groups['control_plane'] + groups['workers'] }}"
+      register: node_ready
+      retries: 5
+      delay: 5
+      until: node_ready.rc == 0
+      changed_when: false
+
+    - name: 칼리코, CoreDNS 대기
+      ansible.builtin.command: kubectl -n {{ item.namespace }} rollout status {{ item.resource }} --timeout=300s
+      loop:
+        - { namespace: calico-system, resource: daemonset/calico-node }
+        - { namespace: kube-system, resource: deployment/coredns }
+      changed_when: false
