@@ -1,0 +1,23 @@
+base: template:_images/ubuntu-24.04
+arch: aarch64
+vmType: vz
+
+cpus: 3
+memory: 8GiB
+disk: 60GiB
+
+networks:
+  - lima: user-v2
+
+mounts: []
+
+containerd:
+  system: false
+  user: false
+
+portForwards:
+  - hostIP: 127.0.0.1
+    hostPort: 18082
+    guestIP: 127.0.0.1
+    guestPort: 18081
+    proto: tcp

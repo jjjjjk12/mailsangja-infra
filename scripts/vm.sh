@@ -6,8 +6,8 @@ repo_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 # The list is in startup order. Shutdown uses the reverse order.
 vms=(
   ms-cp:control-plane.yaml
-  ms-worker-1:worker.yaml
-  ms-worker-2:worker.yaml
+  ms-worker-1:worker-1.yaml
+  ms-worker-2:worker-2.yaml
   ms-gpu:worker-gpu.yaml
 )
 
