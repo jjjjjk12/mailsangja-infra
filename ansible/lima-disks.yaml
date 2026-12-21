@@ -1,0 +1,48 @@
+---
+- name: Create Lima disks for Ceph
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    ceph_disks:
+      - name: ms-worker-1-ceph
+        size_gib: 50
+        format: raw
+      - name: ms-worker-2-ceph
+        size_gib: 50
+        format: raw
+    existing_disks: "{{ disk_list.stdout_lines | map('from_json') | list }}"
+    existing_names: "{{ existing_disks | map(attribute='name') | list }}"
+
+  tasks:
+    - name: Read existing Lima disks
+      ansible.builtin.command: limactl disk list --json
+      register: disk_list
+      changed_when: false
+      check_mode: false
+
+    - name: Verify existing disk size and format
+      ansible.builtin.assert:
+        that:
+          - actual_disk.size == (item.size_gib * 1024 ** 3)
+          - actual_disk.format == item.format
+        fail_msg: "{{ item.name }} already exists with a different size or format."
+      vars:
+        actual_disk: "{{ existing_disks | selectattr('name', 'equalto', item.name) | first }}"
+      loop: "{{ ceph_disks }}"
+      when: item.name in existing_names
+
+    - name: Create missing Lima disks
+      ansible.builtin.command:
+        argv:
+          - limactl
+          - disk
+          - create
+          - "{{ item.name }}"
+          - --size
+          - "{{ item.size_gib }}GiB"
+          - --format
+          - "{{ item.format }}"
+      loop: "{{ ceph_disks }}"
+      when: item.name not in existing_names

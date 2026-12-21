@@ -6,6 +6,10 @@ cpus: 3
 memory: 8GiB
 disk: 60GiB
 
+additionalDisks:
+  - name: ms-worker-2-ceph
+    format: false
+
 networks:
   - lima: user-v2
 
